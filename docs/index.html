@@ -436,6 +436,7 @@
 
     // ---------- File picker ----------
     let currentFile = null;
+    let buildBusy = false;
     els.fileInput.addEventListener("change", (e) => {
       const f = e.target.files && e.target.files[0];
       if (f) setFile(f);
@@ -452,6 +453,7 @@
       if (f) setFile(f);
     });
     function setFile(f) {
+      if (buildBusy) { toast("A build is already being tracked", "warn"); return; }
       if (!f.name.toLowerCase().endsWith(".zip")) {
         toast("Please select a .zip file", "err");
         return;
@@ -463,7 +465,7 @@
     }
     function updateBuildBtn() {
       const c = loadConn();
-      els.btnBuild.disabled = !(currentFile && c.owner && c.repo && c.pat);
+      els.btnBuild.disabled = buildBusy || !(currentFile && c.owner && c.repo && c.pat);
     }
 
     // ---------- Toast / status ----------
@@ -488,7 +490,7 @@
         "X-GitHub-Api-Version": "2022-11-28",
         ...(opts.headers || {}),
       };
-      return fetch(API + path, { ...opts, headers });
+      return fetch(API + path, { cache: "no-store", ...opts, headers });
     }
     async function apiJson(path, opts = {}) {
       const res = await api(path, opts);
@@ -507,9 +509,18 @@
 
     // ---------- Build pipeline ----------
     els.btnBuild.addEventListener("click", buildApk);
-    els.btnStopPoll.addEventListener("click", () => { stopPolling(); });
+    els.btnStopPoll.addEventListener("click", () => {
+      if (!pollTimer) return;
+      stopPolling();
+      window._currentRunId = null;
+      window._allRunIds = [];
+      buildBusy = false;
+      updateBuildBtn();
+      appendLog("Tracking stopped locally; the GitHub workflow may still be running.");
+    });
 
     async function buildApk() {
+      if (buildBusy) return;
       const c = loadConn();
       if (!c.owner || !c.repo || !c.pat) { toast("Detect your repo first (step 1)", "err"); return; }
       if (!currentFile) { toast("Pick a ZIP first", "err"); return; }
@@ -525,6 +536,7 @@
         toast(`Heads up: ${formatBytes(currentFile.size)} is large — base64 encoding + upload may take 30+ seconds.`, "warn", 8000);
       }
 
+      buildBusy = true;
       els.btnBuild.disabled = true;
       els.cardProgress.style.display = "";
       els.cardResult.style.display = "none";
@@ -539,6 +551,9 @@
       // Track state for the polling / result phases.
       window._currentRunId = null;
       window._currentCommitSha = null;
+      window._allRunIds = [];
+      els.runLink.removeAttribute("href");
+      els.resultContent.textContent = "";
 
       try {
         // 1. Verify repo is reachable
@@ -686,34 +701,26 @@
             build_variant: els.variant.value,
             enable_ndk: els.enableNdk.checked,
           };
-          try {
-            await api(`/repos/${c.owner}/${c.repo}/actions/workflows/${WORKFLOW_ANDROID}/dispatches`, {
-              method: "POST",
-              body: JSON.stringify({ ref: repoInfo.default_branch, inputs }),
-              headers: { "Content-Type": "application/json" },
-            });
-            dispatched.push({ workflow: "android", workflowId: WORKFLOW_ANDROID });
-            appendLog("  ✓ Android workflow dispatched");
-          } catch (e) {
-            if (e.status && e.status >= 400) throw e;
-          }
+          await apiJson(`/repos/${c.owner}/${c.repo}/actions/workflows/${WORKFLOW_ANDROID}/dispatches`, {
+            method: "POST",
+            body: JSON.stringify({ ref: repoInfo.default_branch, inputs }),
+            headers: { "Content-Type": "application/json" },
+          });
+          dispatched.push({ workflow: "android", workflowId: WORKFLOW_ANDROID });
+          appendLog("  ✓ Android workflow dispatched");
         }
         if (wantDesktop) {
           const inputs = {
             zip_path: commitPath,
             target: desktopTarget,
           };
-          try {
-            await api(`/repos/${c.owner}/${c.repo}/actions/workflows/${WORKFLOW_DESKTOP}/dispatches`, {
-              method: "POST",
-              body: JSON.stringify({ ref: repoInfo.default_branch, inputs }),
-              headers: { "Content-Type": "application/json" },
-            });
-            dispatched.push({ workflow: "desktop", workflowId: WORKFLOW_DESKTOP });
-            appendLog(`  ✓ Desktop workflow dispatched (target=${desktopTarget})`);
-          } catch (e) {
-            if (e.status && e.status >= 400) throw e;
-          }
+          await apiJson(`/repos/${c.owner}/${c.repo}/actions/workflows/${WORKFLOW_DESKTOP}/dispatches`, {
+            method: "POST",
+            body: JSON.stringify({ ref: repoInfo.default_branch, inputs }),
+            headers: { "Content-Type": "application/json" },
+          });
+          dispatched.push({ workflow: "desktop", workflowId: WORKFLOW_DESKTOP });
+          appendLog(`  ✓ Desktop workflow dispatched (target=${desktopTarget})`);
         }
         if (dispatched.length === 0) {
           throw new Error("No workflow was dispatched — check the target selection");
@@ -727,23 +734,24 @@
         appendLog("→ Waiting for the workflow run tied to this upload…");
         els.uploadStatus.textContent = "waiting for matching run…";
         const expectedSha = window._currentCommitSha;
-        const dispatchStartedAt = new Date(Date.now() - 5000).toISOString();
+        // Do not use the GitHub event query filter: its index can lag behind the unfiltered run list.
         const expectedWorkflows = dispatched.map(d => d.workflowId);
         let dispatchedRuns = [];
-        for (let attempt = 1; attempt <= 18; attempt++) {
-          const runs = await apiJson(`/repos/${c.owner}/${c.repo}/actions/runs?per_page=30&event=workflow_dispatch`);
+        for (let attempt = 1; attempt <= 36; attempt++) {
+          const runs = await apiJson(`/repos/${c.owner}/${c.repo}/actions/runs?per_page=100`);
           dispatchedRuns = (runs.workflow_runs || []).filter(r =>
             r.head_branch === repoInfo.default_branch &&
             r.event === "workflow_dispatch" &&
             r.head_sha === expectedSha &&
-            expectedWorkflows.includes(r.path.split("/").pop())
+            expectedWorkflows.includes((r.path || "").split("/").pop().split("@")[0])
           );
-          if (dispatchedRuns.length >= expectedWorkflows.length) break;
-          appendLog(`  ⏳ Matching run not visible yet (attempt ${attempt}/18); ignoring older runs…`);
+          const matchedWorkflows = new Set(dispatchedRuns.map(r => (r.path || "").split("/").pop().split("@")[0]));
+          if (expectedWorkflows.every(w => matchedWorkflows.has(w))) break;
+          appendLog(`  ⏳ Matching run not visible yet (attempt ${attempt}/36); ignoring older runs…`);
           await sleep(5000);
         }
-        if (dispatchedRuns.length === 0) {
-          throw new Error(`No workflow run found for uploaded commit ${expectedSha.slice(0, 7)}. Older runs were deliberately ignored.`);
+        if (!expectedWorkflows.every(w => dispatchedRuns.some(r => (r.path || "").split("/").pop().split("@")[0] === w))) {
+          throw new Error(`Not all requested workflow runs were found for uploaded commit ${expectedSha.slice(0, 7)}. Older runs were deliberately ignored.`);
         }
         // Keep only the newest matching run per workflow, never a run from a
         // previous upload. For "all", poll the latest matching run and retain
@@ -751,7 +759,7 @@
         dispatchedRuns.sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
         const uniqueByWorkflow = new Map();
         for (const r of dispatchedRuns) {
-          const key = r.path.split("/").pop();
+          const key = (r.path || "").split("/").pop().split("@")[0];
           if (!uniqueByWorkflow.has(key)) uniqueByWorkflow.set(key, r);
         }
         dispatchedRuns = Array.from(uniqueByWorkflow.values());
@@ -775,7 +783,8 @@
         els.runStatus.innerHTML = '<span class="badge failure">failed</span>';
         els.progressBar.style.width = "0%";
         toast(e.message, "err", 6000);
-        els.btnBuild.disabled = false;
+        buildBusy = false;
+        updateBuildBtn();
       }
     }
 
@@ -795,19 +804,27 @@
     let pollTimer = null;
     let pollStart = null;
     let lastStepCount = 0;
+    let pollingRunId = null;
     function startPolling(runId) {
       stopPolling();
       pollStart = Date.now();
       lastStepCount = 0;
-      pollTimer = setInterval(() => pollRun(runId), 8000);
-      pollRun(runId);
+      pollingRunId = runId;
+      pollTimer = setTimeout(() => pollRun(runId), 0);
     }
-    function stopPolling() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
+    function stopPolling() {
+      if (pollTimer) clearTimeout(pollTimer);
+      pollTimer = null;
+      pollingRunId = null;
+    }
 
     async function pollRun(runId) {
+      if (pollingRunId !== runId || window._currentRunId !== runId) return;
       const c = loadConn();
       try {
         const run = await apiJson(`/repos/${c.owner}/${c.repo}/actions/runs/${runId}`);
+        if (pollingRunId !== runId || window._currentRunId !== runId) return;
+        if (run.id !== runId || run.head_sha !== window._currentCommitSha) throw new Error("Run does not match the current upload");
         const elapsed = pollStart ? Math.floor((Date.now() - pollStart) / 1000) : 0;
         els.runElapsed.textContent = formatDuration(elapsed);
 
@@ -828,6 +845,7 @@
         els.progressBar.style.width = pct + "%";
 
         const jobs = await apiJson(`/repos/${c.owner}/${c.repo}/actions/runs/${runId}/jobs`);
+        if (pollingRunId !== runId || window._currentRunId !== runId) return;
         const steps = (jobs.jobs && jobs.jobs[0] && jobs.jobs[0].steps) || [];
         if (steps.length !== lastStepCount) {
           els.stepList.innerHTML = steps.map(s => {
@@ -847,7 +865,11 @@
           await showResult(runId, conclusion);
         }
       } catch (e) {
-        appendLog(`[poll error] ${e.message}`);
+        if (pollingRunId === runId) appendLog(`[poll error] ${e.message}`);
+      } finally {
+        if (pollingRunId === runId && window._currentRunId === runId) {
+          pollTimer = setTimeout(() => pollRun(runId), 8000);
+        }
       }
     }
 
@@ -923,7 +945,8 @@
           }
         }
       } finally {
-        els.btnBuild.disabled = false;
+        buildBusy = false;
+        updateBuildBtn();
       }
     }
 
