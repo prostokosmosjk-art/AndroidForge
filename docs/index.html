@@ -312,6 +312,7 @@
 
     const API = "https://api.github.com";
     const STORAGE_KEY = "androidforge.conn.v2";
+    const UI_REVISION = "2026-12-02-r2";
     const WORKFLOW_ANDROID = "build-android.yml";
     const WORKFLOW_DESKTOP = "build-desktop.yml";
     const RELEASE_TAG_PREFIX = "web-build-";
@@ -546,7 +547,7 @@
       els.runId.textContent = "—";
       els.runElapsed.textContent = "0:00";
       els.progressBar.style.width = "5%";
-      appendLog("▶ Starting build pipeline…");
+      appendLog(`▶ Starting build pipeline… (${UI_REVISION})`);
 
       // Track state for the polling / result phases.
       window._currentRunId = null;
@@ -701,12 +702,12 @@
             build_variant: els.variant.value,
             enable_ndk: els.enableNdk.checked,
           };
-          await apiJson(`/repos/${c.owner}/${c.repo}/actions/workflows/${WORKFLOW_ANDROID}/dispatches`, {
+          const dispatchResult = await apiJson(`/repos/${c.owner}/${c.repo}/actions/workflows/${WORKFLOW_ANDROID}/dispatches`, {
             method: "POST",
             body: JSON.stringify({ ref: repoInfo.default_branch, inputs }),
-            headers: { "Content-Type": "application/json" },
+            headers: { "Content-Type": "application/json", "X-GitHub-Api-Version": "2026-03-10" },
           });
-          dispatched.push({ workflow: "android", workflowId: WORKFLOW_ANDROID });
+          dispatched.push({ workflow: "android", workflowId: WORKFLOW_ANDROID, runId: dispatchResult?.workflow_run_id || null });
           appendLog("  ✓ Android workflow dispatched");
         }
         if (wantDesktop) {
@@ -714,12 +715,12 @@
             zip_path: commitPath,
             target: desktopTarget,
           };
-          await apiJson(`/repos/${c.owner}/${c.repo}/actions/workflows/${WORKFLOW_DESKTOP}/dispatches`, {
+          const dispatchResult = await apiJson(`/repos/${c.owner}/${c.repo}/actions/workflows/${WORKFLOW_DESKTOP}/dispatches`, {
             method: "POST",
             body: JSON.stringify({ ref: repoInfo.default_branch, inputs }),
-            headers: { "Content-Type": "application/json" },
+            headers: { "Content-Type": "application/json", "X-GitHub-Api-Version": "2026-03-10" },
           });
-          dispatched.push({ workflow: "desktop", workflowId: WORKFLOW_DESKTOP });
+          dispatched.push({ workflow: "desktop", workflowId: WORKFLOW_DESKTOP, runId: dispatchResult?.workflow_run_id || null });
           appendLog(`  ✓ Desktop workflow dispatched (target=${desktopTarget})`);
         }
         if (dispatched.length === 0) {
@@ -727,42 +728,47 @@
         }
         window._dispatched = dispatched;
 
-        // 5. Find ONLY the run(s) created from the exact commit uploaded above.
-        //    GitHub may return older workflow_dispatch runs first (or before the
-        //    new run has appeared). Never select a run by branch/event alone.
+        // 5. Prefer the run IDs returned by GitHub at dispatch time.
+        // Fall back to the unfiltered list only for legacy 204 responses.
         els.progressBar.style.width = "15%";
-        appendLog("→ Waiting for the workflow run tied to this upload…");
         els.uploadStatus.textContent = "waiting for matching run…";
         const expectedSha = window._currentCommitSha;
-        // Do not use the GitHub event query filter: its index can lag behind the unfiltered run list.
-        const expectedWorkflows = dispatched.map(d => d.workflowId);
-        let dispatchedRuns = [];
+        const workflowName = r => (r.path || "").split("/").pop().split("@")[0];
+        const matches = (r, d) => r.head_branch === repoInfo.default_branch &&
+          r.event === "workflow_dispatch" && r.head_sha === expectedSha &&
+          workflowName(r) === d.workflowId && (!d.runId || r.id === d.runId);
+        const found = new Map();
+        for (const d of dispatched) {
+          if (d.runId) appendLog(`  ✓ GitHub returned exact run ID ${d.runId} (${d.workflowId})`);
+        }
         for (let attempt = 1; attempt <= 36; attempt++) {
-          const runs = await apiJson(`/repos/${c.owner}/${c.repo}/actions/runs?per_page=100`);
-          dispatchedRuns = (runs.workflow_runs || []).filter(r =>
-            r.head_branch === repoInfo.default_branch &&
-            r.event === "workflow_dispatch" &&
-            r.head_sha === expectedSha &&
-            expectedWorkflows.includes((r.path || "").split("/").pop().split("@")[0])
-          );
-          const matchedWorkflows = new Set(dispatchedRuns.map(r => (r.path || "").split("/").pop().split("@")[0]));
-          if (expectedWorkflows.every(w => matchedWorkflows.has(w))) break;
-          appendLog(`  ⏳ Matching run not visible yet (attempt ${attempt}/36); ignoring older runs…`);
+          const pending = dispatched.filter(d => !found.has(d.workflowId));
+          for (const d of pending.filter(d => d.runId)) {
+            try {
+              const r = await apiJson(`/repos/${c.owner}/${c.repo}/actions/runs/${d.runId}`);
+              if (!matches(r, d)) throw new Error("Returned run does not match the uploaded commit/workflow");
+              found.set(d.workflowId, r);
+            } catch (e) {
+              if (e.status !== 404) throw e;
+            }
+          }
+          const legacy = pending.filter(d => !d.runId);
+          if (legacy.length) {
+            const response = await apiJson(`/repos/${c.owner}/${c.repo}/actions/runs?per_page=100`);
+            for (const d of legacy) {
+              const r = (response.workflow_runs || []).filter(r => matches(r, d))
+                .sort((a,b) => b.id - a.id)[0];
+              if (r) found.set(d.workflowId, r);
+            }
+          }
+          if (found.size === dispatched.length) break;
+          appendLog(`  ⏳ Waiting for exact run (attempt ${attempt}/36); older runs ignored…`);
           await sleep(5000);
         }
-        if (!expectedWorkflows.every(w => dispatchedRuns.some(r => (r.path || "").split("/").pop().split("@")[0] === w))) {
-          throw new Error(`Not all requested workflow runs were found for uploaded commit ${expectedSha.slice(0, 7)}. Older runs were deliberately ignored.`);
+        if (found.size !== dispatched.length) {
+          throw new Error(`No matching run for upload ${expectedSha.slice(0,7)}. No previous APK will be shown.`);
         }
-        // Keep only the newest matching run per workflow, never a run from a
-        // previous upload. For "all", poll the latest matching run and retain
-        // every matching run ID for release lookup.
-        dispatchedRuns.sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
-        const uniqueByWorkflow = new Map();
-        for (const r of dispatchedRuns) {
-          const key = (r.path || "").split("/").pop().split("@")[0];
-          if (!uniqueByWorkflow.has(key)) uniqueByWorkflow.set(key, r);
-        }
-        dispatchedRuns = Array.from(uniqueByWorkflow.values());
+        const dispatchedRuns = Array.from(found.values());
         const primaryRun = dispatchedRuns[0];
         window._currentRunId = primaryRun.id;
         window._allRunIds = dispatchedRuns.map(r => r.id);
@@ -1032,6 +1038,10 @@
 
     // ---------- Init ----------
     restoreConn();
+    const revision = document.createElement("div");
+    revision.style.cssText = "text-align:center;color:#8b949e;font-size:12px;padding:8px";
+    revision.textContent = "AndroidForge UI " + UI_REVISION;
+    document.body.appendChild(revision);
   </script>
 </body>
 </html>
