@@ -204,6 +204,24 @@ def apply_fixes(detect: dict, fixes: list[dict], android_sdk_root: str) -> list[
         "android.enableJetifier=true",
     ]
 
+    # Explicitly disabled AndroidX conflicts with declared AndroidX dependencies.
+    # Preserve the opt-out for legacy projects without evidence of AndroidX.
+    uses_androidx = False
+    for pattern in ("*.gradle", "*.gradle.kts", "libs.versions.toml"):
+        for candidate in root.rglob(pattern):
+            if any(part in (".git", ".gradle", "build", "node_modules", ".dart_tool")
+                   for part in candidate.relative_to(root).parts):
+                continue
+            try:
+                if re.search(r"""["']androidx\.[\w.-]+:[\w.-]+""",
+                             candidate.read_text(encoding="utf-8", errors="replace")):
+                    uses_androidx = True
+                    break
+            except OSError:
+                continue
+        if uses_androidx:
+            break
+
     def _inject_gradle_properties(props_path: Path, location_label: str) -> None:
         if props_path.exists():
             content = props_path.read_text(encoding="utf-8", errors="replace")
@@ -237,6 +255,16 @@ def apply_fixes(detect: dict, fixes: list[dict], android_sdk_root: str) -> list[
                 for line in ANDROIDX_LINES:
                     content += f"{line}\n"
                 changes.append("added useAndroidX=true + enableJetifier=true")
+            elif uses_androidx:
+                updated = re.sub(
+                    r"(?m)^[ \t]*android\.useAndroidX[ \t]*=[ \t]*false[ \t]*$",
+                    "android.useAndroidX=true",
+                    content,
+                    flags=re.IGNORECASE,
+                )
+                if updated != content:
+                    content = updated
+                    changes.append("enabled AndroidX for declared AndroidX dependencies")
             if changes:
                 props_path.write_text(content)
                 applied.append(f"Updated {location_label}: {', '.join(changes)}")
