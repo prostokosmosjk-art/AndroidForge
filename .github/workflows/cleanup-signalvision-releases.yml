@@ -1,0 +1,103 @@
+name: Clean old SignalVision releases
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Preview first; delete removes only verified old SignalVision release APKs"
+        type: choice
+        required: true
+        default: preview
+        options:
+          - preview
+          - delete
+permissions:
+  contents: write
+concurrency:
+  group: signalvision-release-cleanup
+  cancel-in-progress: false
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Preview or delete verified releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MODE: ${{ inputs.mode }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GH_REPO" == "prostokosmosjk-art/AndroidForge" ]]
+          [[ "$MODE" == "preview" || "$MODE" == "delete" ]]
+          protected="web-build-output-47705624111"
+          # Fixed inventory verified against source filenames in Actions.
+          targets=(
+          web-build-output-47679053959 # Build #309 output
+          web-build-output-47663148658 # Build #308 output
+          web-build-output-47657083197 # Build #307 output
+          web-build-output-47653726799 # Build #306 output
+          web-build-output-47649113715 # Build #305 output
+          web-build-output-47643014319 # Build #304 output
+          web-build-output-47592498958 # Build #303 output
+          web-build-output-47591605365 # Build #302 output
+          web-build-output-47587718703 # Build #301 output
+          web-build-output-47580428253 # Build #300 output
+          web-build-output-47575945883 # Build #299 output
+          web-build-output-47569786705 # Build #298 output
+          web-build-output-47567904354 # Build #297 output
+          web-build-output-47565680164 # Build #296 output
+          web-build-output-47563792772 # Build #295 output
+          web-build-output-47562416899 # Build #294 output
+          web-build-output-47561585668 # Build #293 output
+          web-build-output-47559751964 # Build #292 output
+          web-build-output-47558234231 # Build #291 output
+          web-build-output-47555355682 # Build #290 output
+          web-build-output-47549054136 # Build #289 output
+          web-build-output-47546459496 # Build #288 output
+          web-build-output-47545259733 # Build #287 output
+          web-build-output-47544113247 # Build #286 output
+          web-build-output-47542504677 # Build #285 output
+          web-build-output-47541481135 # Build #284 output
+          web-build-output-47538541671 # Build #283 output
+          web-build-output-47536880393 # Build #282 output
+          web-build-output-47535601355 # Build #281 output
+          web-build-output-47534071451 # Build #280 output
+          web-build-output-47533275606 # Build #279 output
+          web-build-output-47532423298 # Build #278 output
+          web-build-output-47531057224 # Build #277 output
+          web-build-output-47530086771 # Build #276 output
+          web-build-output-47526375948 # Build #275 output
+          web-build-output-47525245306 # Build #274 output
+          web-build-output-47523856559 # Build #273 output
+          web-build-output-47523528832 # Build #272 output
+          web-build-output-47518848902 # Build #271 output
+          web-build-output-47497877461 # Build #268 output
+          web-build-output-47496679497 # Build #267 output
+          web-build-output-47487229868 # Build #266 output
+          )
+          current="$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[].tag_name')"
+          planned=()
+          for tag in "${targets[@]}"; do
+            [[ "$tag" != "$protected" && "$tag" =~ ^web-build-output-[0-9]+$ ]]
+            if grep -Fxq "$tag" <<< "$current"; then
+              planned+=("$tag")
+            fi
+          done
+          {
+            echo "## SignalVision release cleanup"
+            echo "Mode: $MODE"
+            echo "Protected: $protected (Build #315, public 1.0.4)"
+            echo "Matched: ${#planned[@]}"
+            for tag in "${planned[@]}"; do
+              echo "- $tag"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$MODE" == "preview" ]]; then
+            echo "Preview only; nothing deleted."
+            exit 0
+          fi
+          for tag in "${planned[@]}"; do
+            echo "Deleting release $tag (retaining Git tag)"
+            gh release delete "$tag" --repo "$GH_REPO" --yes
+          done
+          echo "Deleted ${#planned[@]} old releases." >> "$GITHUB_STEP_SUMMARY"
