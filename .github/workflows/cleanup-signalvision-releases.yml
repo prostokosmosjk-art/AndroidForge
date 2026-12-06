@@ -1,15 +1,17 @@
-name: Clean old SignalVision releases
+name: AndroidForge cleanup
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Preview first; delete removes only verified old SignalVision release APKs"
+        description: "preview/delete = old SignalVision releases; preview-input/delete-input = all uploaded source ZIPs"
         type: choice
         required: true
         default: preview
         options:
           - preview
           - delete
+          - preview-input
+          - delete-input
 permissions:
   contents: write
 concurrency:
@@ -20,6 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Preview or delete verified releases
+        if: inputs.mode == 'preview' || inputs.mode == 'delete'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -115,3 +118,64 @@ jobs:
             gh release delete "$tag" --repo "$GH_REPO" --yes
           done
           echo "Deleted ${#planned[@]} old releases." >> "$GITHUB_STEP_SUMMARY"
+      - name: Checkout main for uploaded ZIP cleanup
+        if: inputs.mode == 'preview-input' || inputs.mode == 'delete-input'
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+      - name: Preview or clear uploaded source ZIPs
+        if: inputs.mode == 'preview-input' || inputs.mode == 'delete-input'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MODE: ${{ inputs.mode }}
+          RUN_ID: ${{ github.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GH_REPO" == "prostokosmosjk-art/AndroidForge" ]]
+          [[ "$GITHUB_REF" == "refs/heads/main" ]]
+          [[ "$MODE" == "preview-input" || "$MODE" == "delete-input" ]]
+          # Only root-level uploaded ZIPs matching the web UI naming convention.
+          # Keep .gitkeep, scripts, configuration, releases, keys and Git history.
+          targets=()
+          total=0
+          while IFS= read -r -d '' path; do
+            if [[ "$path" =~ ^input/web-build-[0-9]+-[^/]+\.zip$ && -f "$path" && ! -L "$path" ]]; then
+              targets+=("$path")
+              size="$(stat -c '%s' -- "$path")"
+              total=$((total + size))
+            fi
+          done < <(git ls-files -z -- input/)
+          {
+            echo "## Uploaded source ZIP cleanup"
+            echo "Mode: $MODE"
+            echo "Matched: ${#targets[@]} files"
+            echo "Total bytes: $total"
+            echo "Includes uploaded ZIPs from all projects, including latest builds."
+            echo "Keeps release APKs, keys, .gitkeep, settings, Gradle cache and Git history."
+            echo ""
+            for path in "${targets[@]}"; do
+              printf -- '- %s\n' "$path"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$MODE" == "preview-input" || "${#targets[@]}" == "0" ]]; then
+            echo "No files changed."
+            exit 0
+          fi
+          # Refuse to clean while another Android/desktop build is pending.
+          for status in queued in_progress waiting requested pending; do
+            active="$(gh api --paginate "repos/$GH_REPO/actions/runs?status=$status&per_page=100" --jq '.workflow_runs[] | select(.path | test("^\\.github/workflows/build-(android|desktop)\\.yml(@.*)?$")) | .id')"
+            if [[ -n "$active" ]]; then
+              echo "::error::Builds are active ($status). Finish them before clearing input."
+              exit 1
+            fi
+          done
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git rm -- "${targets[@]}"
+          git commit -m "Clear uploaded AndroidForge source ZIP cache"
+          # Normal fast-forward push only. Concurrent uploads cause a safe failure.
+          git push origin HEAD:refs/heads/main
+          echo "Deleted ${#targets[@]} ZIPs ($total bytes) from main." >> "$GITHUB_STEP_SUMMARY"
