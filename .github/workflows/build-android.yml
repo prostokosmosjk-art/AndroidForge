@@ -102,6 +102,7 @@ env:
 # to run the "Build & Publish Android Image" workflow once.
 jobs:
   build:
+    if: github.event.repository.name != 'AndroidForge-Private' || github.event.repository.private == true
     name: Build APK
     runs-on: ubuntu-latest
     # The image is published by build-android-image.yml to GHCR.
@@ -121,6 +122,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: ${{ github.event.repository.private != true }}
 
       # Python is already installed in the Docker image — but we still need
       # to install the project's specific Python deps (PyYAML).
@@ -368,6 +370,7 @@ jobs:
       # build, and secrets are never passed to Gradle or source-project scripts.
       # ---------------------------------------------------------------------
       - name: Sign release APKs
+        id: sign
         if: inputs.build_variant == 'release' && steps.collect.outputs.apk_count != '0' && steps.collect.outputs.apk_count != ''
         env:
           RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
@@ -450,7 +453,7 @@ jobs:
       # apt requires a GPG key that sometimes fails to import.
       # ---------------------------------------------------------------------
       - name: Publish APKs to output release
-        if: always() && steps.collect.outputs.apk_count != '0' && steps.collect.outputs.apk_count != ''
+        if: always() && steps.collect.outputs.apk_count != '0' && steps.collect.outputs.apk_count != '' && (github.event.repository.private != true || (steps.build.outputs.build_succeeded == 'true' && (inputs.build_variant != 'release' || steps.sign.outcome == 'success')))
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
