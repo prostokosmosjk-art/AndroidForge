@@ -42,6 +42,7 @@ jobs:
   # The job-level `if:` doesn't support the `matrix` context, so we
   # compute the matrix dynamically here and pass it to the build job.
   decide:
+    if: github.event.repository.name != 'AndroidForge-Private' || github.event.repository.private == true
     name: Decide matrix
     runs-on: ubuntu-latest
     outputs:
@@ -83,6 +84,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: ${{ github.event.repository.private != true }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
