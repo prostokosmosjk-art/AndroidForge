@@ -197,8 +197,10 @@
           It never touches any other server. <a href="https://github.com/settings/tokens" target="_blank" rel="noopener">Create a token &rarr;</a>
         </div>
       </div>
+      <div class="row"><label for="build-privacy">Режим сборки / Build privacy</label><select id="build-privacy"><option value="private" selected>🔒 Защищённая — Private</option><option value="public">🌐 Публичная — Public</option></select><p class="small">Private mode stores ZIPs, logs and binaries in a private repository. No automatic fallback to public.</p></div>
       <div class="btn-row">
-        <button id="btn-save">Detect &amp; save</button>
+        <button id="btn-private" class="secondary">🔒 Создать закрытый сборщик</button>
+        <button id="btn-save">Подключить выбранный режим</button>
         <button class="secondary" id="btn-clear">Clear</button>
         <span id="conn-status"></span>
       </div>
@@ -312,7 +314,7 @@
 
     const API = "https://api.github.com";
     const STORAGE_KEY = "androidforge.conn.v2";
-    const UI_REVISION = "2026-12-02-r2";
+    const UI_REVISION = "2026-12-07-private-r1";
     const WORKFLOW_ANDROID = "build-android.yml";
     const WORKFLOW_DESKTOP = "build-desktop.yml";
     const RELEASE_TAG_PREFIX = "web-build-";
@@ -320,7 +322,7 @@
     // ---------- DOM ----------
     const $ = (id) => document.getElementById(id);
     const els = {
-      pat: $("pat"),
+      pat: $("pat"), privacy: $("build-privacy"), btnPrivate: $("btn-private"),
       btnSave: $("btn-save"), btnClear: $("btn-clear"), connStatus: $("conn-status"),
       cardUpload: $("card-upload"),
       fileDrop: $("file-drop"), fileInput: $("file-input"), fileLabel: $("file-label"),
@@ -344,6 +346,7 @@
     function restoreConn() {
       const c = loadConn();
       els.pat.value = c.pat || "";
+      els.privacy.value = "private";
       updateConnStatus();
       if (c.pat && c.owner && c.repo) {
         // Already connected — show the upload card.
@@ -403,12 +406,105 @@
       throw new Error(`Could not find a repository with the AndroidForge workflow file. Please fork https://github.com/Professional-X/AndroidForge first.`);
     }
 
+
+    const PRIVATE_REPO = "AndroidForge-Private";
+    let setupBusy = false;
+    async function setupApi(pat, path, method = "GET", data = undefined) {
+      const res = await fetch(API + path, { method, cache: "no-store",
+        headers: {Accept:"application/vnd.github+json", Authorization:"Bearer "+pat,
+          "X-GitHub-Api-Version":"2022-11-28", "Content-Type":"application/json"},
+        ...(data === undefined ? {} : {body:JSON.stringify(data)}) });
+      const body = await res.json().catch(() => null);
+      if (!res.ok) {
+        const err = new Error(body?.message || "HTTP "+res.status);
+        err.status = res.status; throw err;
+      }
+      return body;
+    }
+    function assertPrivate(info, owner) {
+      if (info.private !== true || info.visibility !== "private" || info.fork ||
+          info.owner?.login.toLowerCase() !== owner.toLowerCase() ||
+          info.name !== PRIVATE_REPO || info.default_branch !== "main") {
+        throw new Error("Private builder must be your independent private repository on main. No ZIP uploaded.");
+      }
+    }
+    async function connectPrivate(pat, create = false) {
+      const me = await setupApi(pat, "/user");
+      const owner = me.login;
+      const dest = "/repos/"+owner+"/"+PRIVATE_REPO;
+      let info;
+      try { info = await setupApi(pat,dest); }
+      catch(e) {
+        if (e.status !== 404 || !create) throw new Error("Private builder unavailable. Set it up first; check token permissions.");
+        info = await setupApi(pat,"/user/repos","POST",{name:PRIVATE_REPO,private:true,auto_init:true,description:"Private AndroidForge build workspace"});
+      }
+      assertPrivate(info,owner);
+      let installed = false;
+      try {
+        await setupApi(pat,dest+"/contents/.github/workflows/"+WORKFLOW_ANDROID);
+        await setupApi(pat,dest+"/contents/.github/workflows/"+WORKFLOW_DESKTOP);
+        installed = true;
+      } catch(e) { if(e.status!==404) throw e; }
+      if (!installed && !create) throw new Error("Private builder not initialized. Use the private setup button.");
+      if (!installed) {
+        const existing = await setupApi(pat,dest+"/contents");
+        if (existing.some(f=>f.name!=="README.md")) throw new Error("Private repository is not empty. Refusing to overwrite.");
+        const src = "/repos/"+owner+"/AndroidForge";
+        const source = await setupApi(pat,src);
+        const sourceRef = await setupApi(pat,src+"/git/refs/heads/"+encodeURIComponent(source.default_branch));
+        const sourceCommit = await setupApi(pat,src+"/git/commits/"+sourceRef.object.sha);
+        const sourceTree = await setupApi(pat,src+"/git/trees/"+sourceCommit.tree.sha+"?recursive=1");
+        if(sourceTree.truncated) throw new Error("Source tree truncated; initialization cancelled.");
+        const allow = p => /^(scripts|config)\//.test(p) ||
+          [".gitignore",".dockerignore","Dockerfile.android","LICENSE","input/.gitkeep","output/.gitkeep",
+          ".github/workflows/build-android.yml",".github/workflows/build-desktop.yml"].includes(p);
+        const files = sourceTree.tree.filter(x=>x.type==="blob" && (x.mode==="100644"||x.mode==="100755") && allow(x.path));
+        if(!files.some(x=>x.path===".github/workflows/"+WORKFLOW_ANDROID) ||
+           !files.some(x=>x.path===".github/workflows/"+WORKFLOW_DESKTOP)) throw new Error("Required workflow missing.");
+        const ref = await setupApi(pat,dest+"/git/refs/heads/main");
+        const commit = await setupApi(pat,dest+"/git/commits/"+ref.object.sha);
+        const tree = [];
+        for (const f of files) {
+          els.connStatus.textContent = "Copying builder: "+f.path;
+          const blob = await setupApi(pat,src+"/git/blobs/"+f.sha);
+          if(blob.encoding!=="base64") throw new Error("Unexpected blob encoding");
+          const copy = await setupApi(pat,dest+"/git/blobs","POST",{content:blob.content,encoding:"base64"});
+          tree.push({path:f.path,mode:f.mode,type:"blob",sha:copy.sha});
+        }
+        assertPrivate(await setupApi(pat,dest),owner);
+        const newTree = await setupApi(pat,dest+"/git/trees","POST",{base_tree:commit.tree.sha,tree});
+        const newCommit = await setupApi(pat,dest+"/git/commits","POST",{message:"Initialize private AndroidForge builder (no uploaded sources)",tree:newTree.sha,parents:[ref.object.sha]});
+        await setupApi(pat,dest+"/git/refs/heads/main","PATCH",{sha:newCommit.sha,force:false});
+      }
+      assertPrivate(await setupApi(pat,dest),owner);
+      saveConn({owner,repo:PRIVATE_REPO,pat,private:true});
+      updateConnStatus();
+      els.cardUpload.style.display="";
+      const url="https://github.com/"+encodeURIComponent(owner)+"/"+PRIVATE_REPO+"/settings/secrets/actions";
+      els.connStatus.innerHTML='<span class="conn-badge">🔒 '+escapeHtml(owner)+"/"+PRIVATE_REPO+'</span> <a href="'+url+'" target="_blank" rel="noopener">Signing secrets</a>';
+      toast("Private builder connected. Copy signing secrets in GitHub Settings before release builds.","ok",9000);
+    }
+    els.btnPrivate.addEventListener("click",async()=>{
+      if(buildBusy||setupBusy) return toast("Finish current operation first","warn");
+      const pat=els.pat.value.trim()||loadConn().pat;
+      if(!pat) return toast("Enter your GitHub token first","err");
+      if(!confirm("Create or initialize your private AndroidForge-Private repository? Existing signing secrets are not copied automatically."))return;
+      setupBusy=true; els.btnPrivate.disabled=true; els.btnSave.disabled=true; els.btnClear.disabled=true;
+      updateBuildBtn();
+      try { els.privacy.value="private"; await connectPrivate(pat,true); }
+      catch(e){toast(e.message,"err",10000);els.connStatus.textContent=e.message;}
+      finally{setupBusy=false;els.btnPrivate.disabled=false;els.btnSave.disabled=false;els.btnClear.disabled=false;updateBuildBtn();}
+    });
+    els.privacy.addEventListener("change",()=>{updateBuildBtn();});
     els.btnSave.addEventListener("click", async () => {
+      if(buildBusy||setupBusy) return toast("Finish current operation first","warn");
       const pat = els.pat.value.trim();
       if (!pat) { toast("Enter your PAT first", "err"); return; }
+      setupBusy=true; els.btnPrivate.disabled=true; els.btnClear.disabled=true; updateBuildBtn();
       els.btnSave.disabled = true;
       els.connStatus.innerHTML = `<span class="conn-badge warn"><span class="spinner"></span> Detecting repo…</span>`;
       try {
+        if(els.privacy.value==="private") { await connectPrivate(pat,false); return; }
         const { owner, repo } = await detectRepo(pat);
         saveConn({ owner, repo, pat });
         updateConnStatus();
@@ -419,10 +515,11 @@
         toast(e.message, "err", 8000);
         els.connStatus.innerHTML = `<span class="conn-badge warn">⚠ ${escapeHtml(e.message)}</span>`;
       } finally {
-        els.btnSave.disabled = false;
+        setupBusy=false; els.btnPrivate.disabled=false; els.btnClear.disabled=false; els.btnSave.disabled=false; updateBuildBtn();
       }
     });
     els.btnClear.addEventListener("click", () => {
+      if(buildBusy||setupBusy) return toast("Finish current operation first","warn");
       clearConn();
       els.pat.value = "";
       els.cardUpload.style.display = "none";
@@ -466,7 +563,8 @@
     }
     function updateBuildBtn() {
       const c = loadConn();
-      els.btnBuild.disabled = buildBusy || !(currentFile && c.owner && c.repo && c.pat);
+      const matching = els.privacy.value==="private" ? c.repo===PRIVATE_REPO : c.repo!==PRIVATE_REPO;
+      els.btnBuild.disabled = buildBusy || setupBusy || !matching || !(currentFile && c.owner && c.repo && c.pat);
     }
 
     // ---------- Toast / status ----------
@@ -521,10 +619,13 @@
     });
 
     async function buildApk() {
-      if (buildBusy) return;
+      if (buildBusy || setupBusy) return;
+      const privacy=els.privacy.value;
       const c = loadConn();
       if (!c.owner || !c.repo || !c.pat) { toast("Detect your repo first (step 1)", "err"); return; }
       if (!currentFile) { toast("Pick a ZIP first", "err"); return; }
+      if (privacy==="private" && c.repo!==PRIVATE_REPO) { toast("Connect the private builder first. No upload made.","err",8000); return; }
+      if (privacy==="public" && c.repo===PRIVATE_REPO) { toast("Connect public AndroidForge first.","err");return; }
 
       // The Git Database API supports files up to 100 MB. Hard-block anything bigger.
       const MAX_BYTES = 100 * 1024 * 1024; // 100 MB
@@ -560,6 +661,8 @@
         // 1. Verify repo is reachable
         appendLog("→ Verifying repository access…");
         const repoInfo = await apiJson(`/repos/${c.owner}/${c.repo}`);
+        if (privacy === "private") { assertPrivate(repoInfo,c.owner); }
+        else if (repoInfo.private !== false || !confirm("PUBLIC BUILD: the source ZIP, build logs and generated files may be publicly accessible. Continue?")) { throw new Error("Public build cancelled or wrong repository selected."); }
         appendLog(`  ✓ ${repoInfo.full_name} (default branch: ${repoInfo.default_branch})`);
 
         // 2. Read the ZIP file and convert to base64.
@@ -891,6 +994,7 @@
           setStatus(els.resultContent, `✗ Build finished with status: <strong>${conclusion}</strong>. Diagnostics are in the run logs below.`, "err");
         }
         const runUrl = `https://github.com/${c.owner}/${c.repo}/actions/runs/${runId}`;
+        if(c.private) els.resultContent.innerHTML += `<p class="small">Private downloads require being signed into GitHub with access to this repository. <a href="https://github.com/${c.owner}/${c.repo}/settings/secrets/actions" target="_blank" rel="noopener">Signing secrets</a></p>`;
         els.resultContent.innerHTML += `<p class="small" style="margin-top:8px;">Run on GitHub: <a href="${runUrl}" target="_blank" rel="noopener">${runUrl}</a></p>`;
         els.resultContent.innerHTML += `<p class="small" style="margin-top:8px;"><a href="${runUrl}" target="_blank" rel="noopener"><button class="secondary">Open run on GitHub &rarr;</button></a></p>`;
 
