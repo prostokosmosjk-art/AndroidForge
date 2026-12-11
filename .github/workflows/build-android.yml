@@ -121,15 +121,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: ${{ github.event.repository.private != true }}
 
       # Python is already installed in the Docker image — but we still need
       # to install the project's specific Python deps (PyYAML).
       - name: Install Python dependencies
         run: |
-          python3 -m pip install --upgrade pip --quiet
-          python3 -m pip install -r scripts/requirements.txt --quiet
+          python3 -m pip install --no-cache-dir --upgrade pip --quiet
+          python3 -m pip install --no-cache-dir -r scripts/requirements.txt --quiet
 
       # ---------------------------------------------------------------------
       # Step 1: Acquire ZIP
@@ -222,6 +222,8 @@ jobs:
       # ---------------------------------------------------------------------
       - name: Install missing Android SDK components
         run: |
+          echo "Available disk before SDK setup:"
+          df -h /root "$GITHUB_WORKSPACE" "${RUNNER_TEMP:-/tmp}"
           # Determine what the project needs from detection.json + toolchain.json
           NEEDS_NDK="${{ steps.toolchain.outputs.needs_ndk }}"
           NDK_VER="${{ steps.toolchain.outputs.ndk_version }}"
@@ -271,32 +273,62 @@ jobs:
           flutter config --enable-linux-desktop --enable-windows-desktop --enable-macos-desktop || true
 
       # ---------------------------------------------------------------------
-      # Step 8: Restore Gradle cache (per-project, across workflow runs)
+      # Step 8: Only restore dependency caches when the runner has headroom.
       # ---------------------------------------------------------------------
+      - name: Check disk headroom for dependency caches
+        id: cache_disk
+        shell: bash
+        run: |
+          echo "Available disk after SDK setup:"
+          df -h /root "$GITHUB_WORKSPACE" "${RUNNER_TEMP:-/tmp}"
+          ready=true
+          for p in /root "$GITHUB_WORKSPACE" "${RUNNER_TEMP:-/tmp}"; do
+            available=$(df -Pk "$p" | awk 'NR==2 {print $4}')
+            if [[ ! "$available" =~ ^[0-9]+$ ]] || [ "$available" -lt 6291456 ]; then
+              ready=false
+            fi
+          done
+          echo "ready=$ready" >> "$GITHUB_OUTPUT"
+          if [ "$ready" != true ]; then
+            echo "::warning::Less than 6 GiB of free disk; skipping optional dependency caches."
+          fi
+
       - name: Restore Gradle cache
-        if: steps.toolchain.outputs.needs_gradle == 'true'
+        id: gradle_cache
+        if: steps.toolchain.outputs.needs_gradle == 'true' && steps.cache_disk.outputs.ready == 'true'
+        continue-on-error: true
         uses: actions/cache@v4
         with:
           path: |
             /root/.gradle/caches
             /root/.gradle/wrapper
-            ${{ steps.extract.outputs.project_root }}/.gradle
-          key: gradle-${{ steps.toolchain.outputs.gradle_version }}-${{ hashFiles('**/build.gradle*', '**/gradle-wrapper.properties', '**/libs.versions.toml') }}
-          restore-keys: |
-            gradle-${{ steps.toolchain.outputs.gradle_version }}-
-            gradle-
+          key: gradle-v2-${{ steps.toolchain.outputs.gradle_version }}-${{ hashFiles('**/build.gradle*', '**/gradle-wrapper.properties', '**/libs.versions.toml') }}
+
+      - name: Clean incomplete Gradle cache after failed restore
+        if: steps.gradle_cache.outcome == 'failure'
+        run: |
+          echo "::warning::Gradle cache restore failed; removing partial dependency cache and continuing."
+          rm -rf /root/.gradle/caches /root/.gradle/wrapper
+          df -h /root "$GITHUB_WORKSPACE"
 
       # ---------------------------------------------------------------------
       # Step 9: Restore Flutter/Dart cache (for Flutter projects)
       # ---------------------------------------------------------------------
       - name: Restore Flutter pub cache
-        if: steps.toolchain.outputs.needs_flutter == 'true'
+        id: flutter_cache
+        if: steps.toolchain.outputs.needs_flutter == 'true' && steps.cache_disk.outputs.ready == 'true'
+        continue-on-error: true
         uses: actions/cache@v4
         with:
           path: /root/.pub-cache
-          key: flutter-pub-${{ hashFiles('**/pubspec.yaml', '**/pubspec.lock') }}
-          restore-keys: |
-            flutter-pub-
+          key: flutter-pub-v2-${{ hashFiles('**/pubspec.yaml', '**/pubspec.lock') }}
+
+      - name: Clean incomplete Flutter cache after failed restore
+        if: steps.flutter_cache.outcome == 'failure'
+        run: |
+          echo "::warning::Flutter cache restore failed; removing partial dependency cache and continuing."
+          rm -rf /root/.pub-cache
+          df -h /root "$GITHUB_WORKSPACE"
 
       # ---------------------------------------------------------------------
       # Step 10: Verify standalone Gradle (used if wrapper is missing)
