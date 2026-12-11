@@ -262,7 +262,23 @@ def detect_native(root: Path) -> dict[str, Any]:
         "has_ndk_build": False,
         "cpp_files": 0,
     }
-    for sub in [root, *(s for s in root.iterdir() if s.is_dir())]:
+    # Standalone firmware and vendor reference sources are not Android JNI.
+    # Only ignore these top-level trees when Android Gradle scripts have no
+    # native build declaration, path reference, or Gradle module in them.
+    gradle_files = [*root.rglob("*.gradle"), *root.rglob("*.gradle.kts")]
+    gradle_text = "\n".join(read_file(f) for f in gradle_files)
+    android_gradle = bool(re.search(r"\bcom\.android\.(?:application|library|test|dynamic-feature)\b", gradle_text))
+    explicit_native = bool(re.search(r"\b(?:externalNativeBuild|ndkBuild|ndkVersion|ndkPath|cmake|jni|jniLibs|firmware|third_party)\b", gradle_text, re.IGNORECASE))
+    ignored_roots = set()
+    if android_gradle and not explicit_native:
+        ignored_roots = {name for name in ("firmware", "third_party")
+                         if not any(f.relative_to(root).parts[0] == name for f in gradle_files)}
+
+    def candidate(path: Path) -> bool:
+        parts = path.relative_to(root).parts
+        return not parts or parts[0] not in ignored_roots
+
+    for sub in [root, *(s for s in root.iterdir() if s.is_dir() and candidate(s))]:
         if (sub / "CMakeLists.txt").exists():
             result["has_native"] = True
             result["has_cmake"] = True
@@ -273,12 +289,9 @@ def detect_native(root: Path) -> dict[str, Any]:
             result["has_ndk_build"] = True
             result["build_system"] = "ndk-build"
             break
-    # Count C/C++ source files (shallow scan)
     try:
-        cpp_count = sum(1 for _ in root.rglob("*.cpp"))
-        cpp_count += sum(1 for _ in root.rglob("*.c"))
-        cpp_count += sum(1 for _ in root.rglob("*.cc"))
-        cpp_count += sum(1 for _ in root.rglob("*.cxx"))
+        cpp_count = sum(1 for ext in ("*.cpp", "*.c", "*.cc", "*.cxx")
+                        for p in root.rglob(ext) if candidate(p))
         result["cpp_files"] = cpp_count
         if cpp_count > 0 and not result["has_native"]:
             result["has_native"] = True
