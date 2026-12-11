@@ -227,6 +227,10 @@ jobs:
           # Determine what the project needs from detection.json + toolchain.json
           NEEDS_NDK="${{ steps.toolchain.outputs.needs_ndk }}"
           NDK_VER="${{ steps.toolchain.outputs.ndk_version }}"
+          # A manual NDK request must also work when auto-detection found none.
+          if [ -z "$NDK_VER" ] && [ "${{ github.event.inputs.enable_ndk }}" = "true" ]; then
+            NDK_VER=$(python3 -c "import json; d=json.load(open('detection.json')); print(d.get('versions', {}).get('ndk_version') or '26.1.10909125')")
+          fi
           COMPILE_SDK=$(python3 -c "import json; d=json.load(open('detection.json')); v=d.get('versions',{}).get('compile_sdk'); print(v if v else '')")
           echo "Project compileSdk=$COMPILE_SDK"
           # If the project's compileSdk isn't in our image, install it.
