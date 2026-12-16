@@ -210,13 +210,17 @@
     <!-- Step 2: Upload                                -->
     <!-- ============================================ -->
     <section class="card" id="card-upload" style="display:none;">
-      <h2><span class="step-num">2</span> Upload source ZIP</h2>
+      <h2><span class="step-num">2</span> Upload project ZIPs</h2>
       <div class="row">
         <label for="file-input" class="file-drop" id="file-drop">
-          <span id="file-label">📁 Drop or click to choose a .zip file</span>
-          <input type="file" id="file-input" accept=".zip,application/zip,application/x-zip-compressed" />
+          <span id="file-label">📁 Drop or click to choose one or more ZIPs</span>
+          <input multiple type="file" id="file-input" accept=".zip,application/zip,application/x-zip-compressed" />
         </label>
       </div>
+      <div class="small">Android projects run one at a time. Keep this tab open. Choose Release for configured signing.</div>
+      <div id="queue" aria-live="polite" style="overflow-wrap:anywhere;margin:12px 0"></div>
+      <button class="secondary" id="emptyQueue" hidden>Clear queue</button>
+      <button class="secondary" id="pauseQueue" hidden>Stop after current</button>
       <div class="grid-2">
         <div class="row">
           <label for="target">Target platform</label>
@@ -314,7 +318,7 @@
 
     const API = "https://api.github.com";
     const STORAGE_KEY = "androidforge.conn.v2";
-    const UI_REVISION = "2026-12-07-private-r1";
+    const UI_REVISION = "2026-12-16-batch-r1";
     const WORKFLOW_ANDROID = "build-android.yml";
     const WORKFLOW_DESKTOP = "build-desktop.yml";
     const RELEASE_TAG_PREFIX = "web-build-";
@@ -336,8 +340,9 @@
     };
 
     // ---------- Persistence ----------
+    let pinned=null;
     function loadConn() {
-      try { return JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}"); }
+      if (pinned) return pinned;      try { return JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}"); }
       catch { return {}; }
     }
     function saveConn(c) { localStorage.setItem(STORAGE_KEY, JSON.stringify(c)); }
@@ -525,9 +530,9 @@
       els.cardUpload.style.display = "none";
       els.cardProgress.style.display = "none";
       els.cardResult.style.display = "none";
-      currentFile = null;
-      els.fileLabel.textContent = "📁 Drop or click to choose a .zip file";
-      els.fileDrop.classList.remove("has-file");
+      queue=[]; drawQueue();
+
+
       updateConnStatus();
       toast("Cleared", "warn");
     });
@@ -535,32 +540,100 @@
     // ---------- File picker ----------
     let currentFile = null;
     let buildBusy = false;
-    els.fileInput.addEventListener("change", (e) => {
-      const f = e.target.files && e.target.files[0];
-      if (f) setFile(f);
-    });
+    let queue=[], active=null, paused=false, locked=[];
+    els.fileInput.onchange = e => { addFiles(e.target.files); e.target.value=""; };
+
+
+
     ["dragover", "dragenter"].forEach(ev => els.fileDrop.addEventListener(ev, (e) => {
       e.preventDefault(); els.fileDrop.style.background = "#1c2330";
     }));
     ["dragleave", "drop"].forEach(ev => els.fileDrop.addEventListener(ev, (e) => {
       e.preventDefault(); els.fileDrop.style.background = "";
     }));
-    els.fileDrop.addEventListener("drop", (e) => {
-      e.preventDefault();
-      const f = e.dataTransfer.files && e.dataTransfer.files[0];
-      if (f) setFile(f);
-    });
-    function setFile(f) {
-      if (buildBusy) { toast("A build is already being tracked", "warn"); return; }
-      if (!f.name.toLowerCase().endsWith(".zip")) {
-        toast("Please select a .zip file", "err");
-        return;
+    els.fileDrop.addEventListener("drop", e => addFiles(e.dataTransfer.files));
+    function addFiles(files) {
+      if(buildBusy) return toast("Queue is running","warn");
+      let skipped=0;
+      for(const file of files) {
+        if(!/\.zip$/i.test(file.name)||!file.size||file.size>104857600||
+           queue.some(r=>r.file.name===file.name && r.file.size===file.size && r.file.lastModified===file.lastModified)) {
+          skipped++; continue;
+        }
+        queue.push({file,state:"Waiting"});
       }
-      currentFile = f;
-      els.fileLabel.textContent = `📦 ${f.name} (${formatBytes(f.size)})`;
-      els.fileDrop.classList.add("has-file");
+      if(skipped) toast(skipped+" skipped: duplicate, empty, non-ZIP or over 100 MiB","warn");
+      drawQueue();
+    }
+    function drawQueue(){
+      const box=$("queue");
+      box.replaceChildren();
+      const waiting=queue.filter(r=>r.state==="Waiting");
+      currentFile=active?.file || waiting[0]?.file || null;
+      els.fileLabel.textContent=queue.length ? "＋ Add more ZIPs" : "📁 Drop or click to choose one or more ZIPs";
+      els.fileDrop.classList.toggle("has-file",!!queue.length);
+      $("emptyQueue").hidden=buildBusy||!queue.length;
+      $("pauseQueue").hidden=!buildBusy||paused||!waiting.length;
+      els.btnBuild.textContent=active ? "Building "+(queue.indexOf(active)+1)+" / "+queue.length : waiting.length>1 ? "Build "+waiting.length+" projects" : "Build";
+      for(const r of queue) {
+        const div=document.createElement("div");
+        div.style.cssText="padding:12px 0;border-bottom:1px solid var(--border)";
+        const node=(type,label)=>{
+          const n=document.createElement(type); n.textContent=label; div.append(n); return n;
+        };
+        node("strong",r.file.name);
+        node("div",formatBytes(r.file.size)+" · "+r.state).className="small";
+        function link(url,label){
+          if(!/^https:\/\/github\.com\//.test(url))return;
+          const n=node("a",label); n.href=url; n.target="_blank"; n.rel="noopener"; n.style.display="block";
+        }
+        if(r.url)link(r.url,"GitHub run ↗");
+        for(const asset of r.assets||[]) link(asset.browser_download_url,"↓ "+asset.name);
+        if(!buildBusy){
+          function action(label,fn){
+            const b=node("button",label); b.className="secondary"; b.style.cssText="padding:6px 12px;margin:6px 8px 0 0";
+            b.onclick=()=>{if(!buildBusy){fn();drawQueue();}};
+          }
+          if(r.state!=="Waiting")action("Requeue",()=>{r.state="Waiting";r.assets=[];r.url=null;});
+          action("Remove",()=>queue.splice(queue.indexOf(r),1));
+        }
+        box.append(div);
+      }
       updateBuildBtn();
     }
+    $("emptyQueue").onclick=()=>{if(!buildBusy){queue=[];drawQueue();}};
+    $("pauseQueue").onclick=()=>{paused=true;drawQueue();toast("Remaining projects paused","warn");};
+    function nextProject(){
+      active=paused ? null : queue.find(r=>r.state==="Waiting");
+      if(!active){
+        buildBusy=false; pinned=null;
+        for(const el of locked)el.disabled=false;
+        locked=[];drawQueue();return;
+      }
+      active.state="Uploading";drawQueue();buildApk();
+    }
+    function finishProject(state,stop=false){
+      if(!active)return;
+      active.state=state;
+      paused ||= stop;
+      nextProject();
+    }
+    window.addEventListener("beforeunload",e=>{if(buildBusy){e.preventDefault();e.returnValue="";}});
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
     function updateBuildBtn() {
       const c = loadConn();
       const matching = els.privacy.value==="private" ? c.repo===PRIVATE_REPO : c.repo!==PRIVATE_REPO;
@@ -607,36 +680,46 @@
     }
 
     // ---------- Build pipeline ----------
-    els.btnBuild.addEventListener("click", buildApk);
+    els.btnBuild.addEventListener("click",()=>{
+      if(buildBusy||setupBusy||!currentFile)return;
+      const count=queue.filter(r=>r.state==="Waiting").length;
+      if(count>1&&els.target.value!=="android")return toast("Select Android for multiple projects","warn");
+      if(els.privacy.value==="public"&&!confirm("PUBLIC BUILD: "+count+" project(s), logs and outputs may be public. Continue?"))return;
+      pinned=loadConn(); paused=false;buildBusy=true;
+      locked=[els.privacy,els.target,els.variant,els.enableNdk,els.fileInput,els.btnPrivate,els.btnClear,els.btnSave,els.pat].filter(el=>!el.disabled);
+      for(const el of locked)el.disabled=true;
+      nextProject();
+    });
     els.btnStopPoll.addEventListener("click", () => {
       if (!pollTimer) return;
       stopPolling();
       window._currentRunId = null;
       window._allRunIds = [];
-      buildBusy = false;
-      updateBuildBtn();
+      finishProject("Tracking stopped",true);
+
       appendLog("Tracking stopped locally; the GitHub workflow may still be running.");
     });
 
     async function buildApk() {
-      if (buildBusy || setupBusy) return;
       const privacy=els.privacy.value;
-      const c = loadConn();
-      if (!c.owner || !c.repo || !c.pat) { toast("Detect your repo first (step 1)", "err"); return; }
-      if (!currentFile) { toast("Pick a ZIP first", "err"); return; }
-      if (privacy==="private" && c.repo!==PRIVATE_REPO) { toast("Connect the private builder first. No upload made.","err",8000); return; }
-      if (privacy==="public" && c.repo===PRIVATE_REPO) { toast("Connect public AndroidForge first.","err");return; }
+      const c=loadConn();
 
-      // The Git Database API supports files up to 100 MB. Hard-block anything bigger.
-      const MAX_BYTES = 100 * 1024 * 1024; // 100 MB
-      if (currentFile.size > MAX_BYTES) {
-        toast(`ZIP is ${formatBytes(currentFile.size)} — over the 100 MB GitHub API limit. Please split the project or use Git LFS.`, "err", 8000);
-        return;
-      }
-      if (currentFile.size > 50 * 1024 * 1024) {
-        // Warn (but allow) for > 50 MB — the upload will take a while.
-        toast(`Heads up: ${formatBytes(currentFile.size)} is large — base64 encoding + upload may take 30+ seconds.`, "warn", 8000);
-      }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
       buildBusy = true;
       els.btnBuild.disabled = true;
@@ -662,7 +745,7 @@
         appendLog("→ Verifying repository access…");
         const repoInfo = await apiJson(`/repos/${c.owner}/${c.repo}`);
         if (privacy === "private") { assertPrivate(repoInfo,c.owner); }
-        else if (repoInfo.private !== false || !confirm("PUBLIC BUILD: the source ZIP, build logs and generated files may be publicly accessible. Continue?")) { throw new Error("Public build cancelled or wrong repository selected."); }
+        else if(privacy!=="public"||repoInfo.private!==false||c.repo===PRIVATE_REPO)throw new Error("Wrong public repository");
         appendLog(`  ✓ ${repoInfo.full_name} (default branch: ${repoInfo.default_branch})`);
 
         // 2. Read the ZIP file and convert to base64.
@@ -885,6 +968,7 @@
         els.progressBar.style.width = "20%";
 
         // 6. Poll the run that matches this upload's exact commit SHA.
+        active.url=primaryRun.html_url; active.state="Building";drawQueue();
         startPolling(primaryRun.id);
       } catch (e) {
         appendLog(`✗ ERROR: ${e.message}`);
@@ -892,8 +976,8 @@
         els.runStatus.innerHTML = '<span class="badge failure">failed</span>';
         els.progressBar.style.width = "0%";
         toast(e.message, "err", 6000);
-        buildBusy = false;
-        updateBuildBtn();
+        finishProject("Error: "+e.message,true);
+
       }
     }
 
@@ -953,7 +1037,7 @@
         if (conclusion === "success" || conclusion === "failure" || conclusion === "cancelled") pct = 100;
         els.progressBar.style.width = pct + "%";
 
-        const jobs = await apiJson(`/repos/${c.owner}/${c.repo}/actions/runs/${runId}/jobs`);
+        const jobs = await apiJson(`/repos/${c.owner}/${c.repo}/actions/runs/${runId}/jobs`).catch(()=>({}));
         if (pollingRunId !== runId || window._currentRunId !== runId) return;
         const steps = (jobs.jobs && jobs.jobs[0] && jobs.jobs[0].steps) || [];
         if (steps.length !== lastStepCount) {
@@ -1055,12 +1139,13 @@
           }
         }
       } finally {
-        buildBusy = false;
-        updateBuildBtn();
+        finishProject(conclusion==="success" ? (active.assets?.length?"Ready":"Success · check run for files") : "Finished · "+conclusion);
+
       }
     }
 
     function renderAssets(assets) {
+      active.assets=assets;
       // Pick primary: prefer .apk (Android) > .tar.gz (Linux) > .zip (Windows).
       // Within .apk, prefer release over debug.
       const apkOnly = assets.filter(a => a.name.toLowerCase().endsWith(".apk"));
